@@ -63,7 +63,7 @@ To avoid inventing thresholds and presenting them as document rules, `skills/squ
 
 | Cost Category                        | Actual Spend                                                                  | Paid Equivalent / Notes                                                                                                                                                                                                           |
 | :----------------------------------- | :---------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Build (Coding & Infra)**           | **$0 incremental API/hosting** (covered by existing Claude Code subscription) | Vercel (free tier, $0), Google AI Studio free tier ($0), OpenRouter free tier ($0).                                                                                                                                               |
+| **Build (Coding & Infra)**           | **$0 incremental API/hosting** (covered by existing Claude Code & Gemini subscriptions) | Vercel (free tier, $0), Google AI Studio free tier ($0), OpenRouter free tier ($0).                                                                                                                                     |
 | **Per-Video Runtime (2 API calls)**  | **$0.00 / video** on free tier                                                | ~**$0.004–$0.016 / video** at paid Gemini Flash token rates (1× `/api/bar-anchor` with 3–5 640px frames + 1× `/api/assess` with ~6–7k-token YAML, JSON telemetry, and <= 12 512px frames). Pose + NCC tracking run locally at $0. |
 | **Unsuitable / Non-Squat Rejection** | **$0.00 / video**                                                             | Rejected deterministically in browser kinematics before any LLM API call fires.                                                                                                                                                   |
 
@@ -71,14 +71,21 @@ To avoid inventing thresholds and presenting them as document rules, `skills/squ
 
 ## 4. How AI Was Used: Delegation, Inspection & Meaningful Failures Fixed
 
-### What I Delegated vs. What I Manually Inspected
+### Multi-AI Workflow: What I Delegated vs. What I Owned & Inspected
 
-- **Delegated to Claude Code (VS Code, Opus 5.5, 4 scoped sessions separated by `/clear`):** Next.js scaffolding, Zod schemas (`src/lib/schema.ts`), MediaPipe WASM/WebGL integration (`poseExtractor.ts`), NCC patch tracking (`barTracker.ts`), canvas overlay math (`AnnotatedPlayer.tsx`), API route wiring, and responsive Dark Studio UI components—strictly constrained by `CLAUDE.md`.
+I split AI usage intentionally into two distinct roles—**planning/research** vs. **code execution**—while keeping architecture decisions, domain verification, and testing strictly human-owned:
+
+- **Delegated to Gemini (Web App, Gemini 4 Neon — Research, Spec & Prompt Engineering):**
+  - Initial deconstruction of the 38-page assignment and reference PDF to surface hidden evaluation traps and structure all 17 rules into `skills/squat-standards.yaml`.
+  - Technical research across engineering forums and Reddit (e.g., Vercel's 4.5 MB request-body ceiling, client-side MediaPipe WASM bundling pitfalls, full skill injection vs. RAG trade-offs, and late-2026 free-tier vision API routing).
+  - Drafting `CLAUDE.md` and structuring the build into 4 isolated, scope-locked implementation prompts for Claude Code, plus targeted fix prompts as bugs surfaced during testing.
+- **Delegated to Claude Code (VS Code, Opus 5.5, 4 scoped sessions separated by `/clear`):**
+  - Next.js scaffolding, Zod schemas (`src/lib/schema.ts`), MediaPipe WASM/WebGL extraction (`poseExtractor.ts`), NCC barbell tracking (`barTracker.ts`), canvas overlay math (`AnnotatedPlayer.tsx`), API routes, deterministic gates (`assessmentGates.ts`), responsive Dark Studio UI, and running `tsc --noEmit` / `npm run build` after each session.
 - **Owned & Manually Inspected:**
-  - Audited all 35 reference pages line-by-line to verify exact section titles, Fig. 2-10 depth taxonomy, and contrarian low-bar cues (preventing generic LLM advice from leaking into the skill).
+  - Audited all 35 reference pages line-by-line to verify exact `source_section` titles, Fig. 2-10 depth taxonomy, and contrarian low-bar cues (preventing generic gym advice from leaking into the skill).
   - Enforced Gemini 3.x API constraints (`gemini-3.8-flash` / `gemini-3.5-flash-lite`, explicitly forbidding deprecated `temperature`/`top_p`/`top_k` params that trigger HTTP 400).
-  - Caught 6 pre-flight architectural issues before running Sessions 2–4 (single-pass 320px grayscale caching, portrait aspect-ratio canvas locking, Vercel `outputFileTracingIncludes` to avoid `ENOENT` on `skills/`, and 12-keyframe payload capping).
-  - Inspected raw per-rep telemetry against rendered UI cards, timestamps, and visual overlays across both test videos.
+  - Caught 6 pre-flight architectural gaps before Sessions 2–4 (single-pass 320px grayscale caching, missing YAML metrics/standing-end keyframes, portrait aspect-ratio canvas locking, monotonic MediaPipe timestamps, Vercel `outputFileTracingIncludes` to prevent `ENOENT` on `skills/`, and 12-keyframe payload capping).
+  - Ran real videos locally and on Vercel, manually cross-checking raw per-rep telemetry against rendered UI cards, timestamps, and visual overlays to catch grounding, edge-case, and failover failures.
 
 ### Meaningful AI Mistake Caught & Corrected (Headline Case)
 
@@ -86,10 +93,10 @@ To avoid inventing thresholds and presenting them as document rules, `skills/squ
   1. **Self-contradiction + bypassed low-confidence rule:** The **Overall Summary** called the bar path _"mild forward offset relative to the midfoot, which is common and acceptable under lighter loads,"_ while the model simultaneously graded both Rep 1 and Rep 2 as **`does_not_meet_standard`**—even though Rep 1 had only **74% bar-tracking coverage** (violating the skill's explicit `> 25%` low-confidence -> `cannot_assess` rule) and the manual specifies no numeric drift cutoff.
   2. **Drifted frame indices:** Even when handed verified CV timestamps in the prompt, the model hallucinated `frame_index` values that had to be snapped back in post-processing (`CORRECTED: FRAME_INDEX`, 11 deterministic checks applied).
 
-  ![Before fix: summary vs verdict contradiction](./docs/evidence/common-sample-before-fix.png)
+  ![Before fix (Findings tab): Rep 1 bar path graded "Doesn't meet standard" at 74% bar-tracking coverage, tagged LOW-CONFIDENCE SIGNAL and CORRECTED: FRAME_INDEX](./docs/evidence/common-sample-before-fix.png)
 
 - **Root cause:** Confidence gating was left partly to LLM prompt adherence and post-hoc overrides _after_ generation, allowing the model to fail a noisy trace and write a summary that contradicted post-processed verdicts.
-- **Architectural fix (`src/app/api/assess/route.ts`):**
+- **Architectural fix (`src/app/api/assess/route.ts` & `src/lib/assessmentGates.ts`):**
   - Moved deterministic `cannot_assess` locks **upstream** (before calling the LLM) and keyed the `< 75%` coverage lock dynamically on the `bar_path_trajectory` signal in `required_signals`—zero hardcoded rule IDs in API routes, preserving live YAML mutability.
   - Passed pre-locked verdicts directly into the prompt so `overall_summary` and **What to Do Next** stay consistent with final per-rep cards, while retaining post-processing as a hard safety net.
   - Applied progressive disclosure in `AssessmentReport.tsx` and `page.tsx`: consumer coaching (`Why`, `What to do`, compact `Observed:` + `Note / Uncertainty:`, and `Manual: <source_section> · Ref p. ...`) stays visible up front while raw telemetry and guardrail traces sit inside a 1-click expandable drawer.
@@ -144,7 +151,7 @@ The screenshots below are from a later run of the same clip. In that run both re
 
 ### Production Reliability Hardening
 
-- **Vercel `HTTP 504` timeouts & OpenRouter `HTTP 401` masking:** Under Gemini free-tier latency/429s, sequential retries initially exceeded Vercel's 60s cap (returning HTML 504) and fell through to an unconfigured OpenRouter placeholder (returning 401 and masking the real Gemini error). Fixed by raising `export const maxDuration = 180` on both API routes, enforcing strict per-attempt `AbortSignal.timeout` limits (`25s` bar-anchor, `35s` assess) with `<= 1s` failover delay, gating OpenRouter strictly on trimmed keys starting with `sk-or-`, and surfacing per-model failure reasons when all providers fail.
+- **Vercel `HTTP 504` timeouts & OpenRouter `HTTP 401` masking:** Under Gemini free-tier latency/429s, sequential retries initially exceeded Vercel's 60s cap (returning HTML 504) and fell through to an unconfigured OpenRouter placeholder (returning 401 and masking the real Gemini error). Fixed by raising `export const maxDuration = 180` on both API routes, enforcing strict per-attempt `AbortSignal.timeout` limits (`25s` bar-anchor, `35s` assess) with a 500 ms failover backoff (skipped after a timeout), gating OpenRouter strictly on trimmed keys starting with `sk-or-`, and surfacing per-model failure reasons when all providers fail.
 - **Upload UX polish:** Added smooth auto-scrolling to the processing progress card on file selection (and back to top when results render) so progress is immediately visible below the recording checklist.
 
 ### Known Limitations & Honest Trade-Offs

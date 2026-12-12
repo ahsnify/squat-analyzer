@@ -38,10 +38,10 @@ Browser (local video — never uploaded)
 
 ## Stack & External Services
 
-- **App & Hosting:** Next.js 16 (App Router), TypeScript, Tailwind CSS, deployed on Vercel Hobby (`maxDuration = 180` on Node.js API routes; `outputFileTracingIncludes` bundles `skills/`).
+- **App & Hosting:** Next.js 16 (App Router), TypeScript, Tailwind CSS, deployed on Vercel Hobby (`maxDuration = 180` on the Node.js `/api/bar-anchor` and `/api/assess` routes; `outputFileTracingIncludes` bundles `skills/`).
 - **Client CV:** `@mediapipe/tasks-vision@1.4.0` (`pose_landmarker_full` float16; WASM loaded from a jsDelivr CDN pinned to the same version), custom constrained-window NCC barbell tracker.
 - **Skill Parsing & Schemas:** `js-yaml` + `zod` (strict 3-state verdict enum: `meets_standard` | `does_not_meet_standard` | `cannot_assess`).
-- **Vision / Grading APIs (`src/lib/llm.ts` via the `@google/genai` SDK with SDK retries disabled, capped at 2 calls/video):**
+- **Vision / Grading APIs (`src/lib/llm.ts`: Gemini via the `@google/genai` SDK with SDK retries disabled, OpenRouter via `fetch` to its chat-completions endpoint; capped at 2 calls/video):**
   1. Primary: Google AI Studio `gemini-3.8-flash`
   2. Fallback 1: Google AI Studio `gemini-3.5-flash-lite`
   3. Fallback 2 (optional): OpenRouter `google/gemma-4-26b-a4b-it:free` (enabled only when `OPENROUTER_API_KEY` starts with `sk-or-`)
