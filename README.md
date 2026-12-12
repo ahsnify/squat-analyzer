@@ -1,6 +1,6 @@
 # Squat Analyzer
 
-Browser-first side-view barbell squat analysis built against the 35-page low-bar back squat reference manual (`Document_for_skill.pdf`, Ref pp. 1–35).
+Browser-first side-view barbell squat analysis built against the 35-page low-bar back squat reference manual (`supplied Document_for_skill.pdf`, Ref pp. 1–35).
 
 - **Live App:** https://squat-analyzer.vercel.app/
 - **Repository:** https://github.com/ahsnify/squat-analyzer
