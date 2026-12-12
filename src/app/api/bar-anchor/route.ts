@@ -25,7 +25,7 @@ import {
 
 // Runs on the Node.js runtime (the default). An explicit `export const runtime = "nodejs"`
 // is rejected by this Next.js version while `cacheComponents` is enabled, so it is omitted.
-export const maxDuration = 60;
+export const maxDuration = 180;
 
 // ---------------------------------------------------------------------------
 // VLM output contract (Gemini-native box_2d: [ymin, xmin, ymax, xmax] in 0–1000)
@@ -226,7 +226,7 @@ export async function POST(req: Request) {
       schemaName: "bar_anchor",
       jsonSchema: vlmJsonSchema(frameIndices.length),
       maxOutputTokens: 2048,
-      timeoutMs: 45_000,
+      timeoutMs: 25_000,
       signal: req.signal,
     });
 

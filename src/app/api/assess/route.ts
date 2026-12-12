@@ -47,7 +47,7 @@ import {
 
 // Node.js runtime (the default). This Next.js version rejects an explicit
 // `export const runtime = "nodejs"` while `cacheComponents` is enabled, so it is omitted.
-export const maxDuration = 60;
+export const maxDuration = 180;
 
 const SET_LEVEL = 0; // LLM-side encoding of rep_number "set_level"
 const MAX_NEXT_STEPS = 5;
@@ -757,7 +757,7 @@ export async function POST(req: Request) {
         schemaName: "squat_assessment",
         jsonSchema: llmJsonSchema(llmRuleIds, skill.rules.map((r) => r.id)),
         maxOutputTokens: 24_000,
-        timeoutMs: 50_000,
+        timeoutMs: 35_000,
         signal: req.signal,
       });
     } catch (e) {

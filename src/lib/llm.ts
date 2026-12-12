@@ -2,10 +2,12 @@
  * Structured-output LLM wrapper (server-only).
  *
  * Chain: GEMINI_MODEL → GEMINI_FALLBACK_MODEL → OPENROUTER_FALLBACK_MODEL (if
- * OPENROUTER_API_KEY is set). A call moves to the next model on HTTP 429/503
- * (plus other transient 5xx / network failures, or output that fails schema
- * validation) after a short backoff. Each model gets exactly one attempt and
- * SDK-level retries are disabled, so free-tier quotas are never burned silently.
+ * OPENROUTER_API_KEY is a real `sk-or-` key). A call moves to the next model on
+ * HTTP 429/503 (plus other transient 5xx / network failures, per-attempt
+ * timeouts, or output that fails schema validation) after a short (<= 1 s)
+ * backoff. Each model gets exactly one attempt with a hard per-attempt timeout,
+ * and SDK-level retries are disabled, so a stalled upstream fails over quickly
+ * instead of hanging until the platform returns HTTP 504.
  *
  * Gemini 3.6+/3.8 guardrail: this module NEVER sends temperature / topP / topK,
  * and `contents` always ends with a user turn (no prefilled model turn).
@@ -24,9 +26,9 @@ const OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions";
 
 const FALLBACK_STATUSES = new Set([429, 503]);
 const TRANSIENT_STATUSES = new Set([500, 502, 504]);
-const DEFAULT_TIMEOUT_MS = 60_000;
-const BACKOFF_BASE_MS = 800;
-const BACKOFF_MAX_MS = 4_000;
+const DEFAULT_TIMEOUT_MS = 30_000;
+/** Pause before failing over after a 429/503/5xx. Kept <= 1 s on purpose. */
+const FAILOVER_BACKOFF_MS = 500;
 
 type Provider = "gemini" | "openrouter";
 
@@ -51,8 +53,11 @@ export function resolveModelChain(): ModelTarget[] {
     chain.push({ provider: "gemini", model: primary, apiKey: geminiKey });
     if (fallback !== primary) chain.push({ provider: "gemini", model: fallback, apiKey: geminiKey });
   }
-  const orKey = process.env.OPENROUTER_API_KEY?.trim();
-  if (orKey) {
+  // Only a real OpenRouter key enables the fallback; blank values and
+  // placeholders such as "your_openrouter_key_optional" are ignored so a
+  // misconfigured last hop cannot fail with HTTP 401 and mask Gemini's error.
+  const orKey = process.env.OPENROUTER_API_KEY?.trim() ?? "";
+  if (orKey.startsWith("sk-or-")) {
     chain.push({
       provider: "openrouter",
       model: envOr("OPENROUTER_FALLBACK_MODEL", DEFAULT_OPENROUTER_MODEL),
@@ -82,6 +87,7 @@ export interface StructuredRequest<T> {
   /** Optional hand-tuned JSON Schema to send instead of z.toJSONSchema(schema). */
   jsonSchema?: Record<string, unknown>;
   maxOutputTokens?: number;
+  /** Hard per-attempt (per-model) timeout. Default 30 s. */
   timeoutMs?: number;
   signal?: AbortSignal;
 }
@@ -144,9 +150,21 @@ function classifyStatus(status: number, message: string): AttemptError {
   return new AttemptError(`HTTP ${status}: ${message}`, fallbackable, status);
 }
 
-function classifyUnknown(err: unknown, signal?: AbortSignal): AttemptError {
+class AttemptTimeoutError extends AttemptError {
+  constructor(readonly timeoutMs: number) {
+    super(`timed out after ${Math.round(timeoutMs / 1000)}s`, true);
+  }
+}
+
+function classifyUnknown(
+  err: unknown,
+  callerSignal: AbortSignal | undefined,
+  timeoutSignal: AbortSignal,
+  timeoutMs: number,
+): AttemptError {
   if (err instanceof AttemptError) return err;
-  if (signal?.aborted) return new AttemptError("request aborted by caller", false);
+  if (callerSignal?.aborted) return new AttemptError("request aborted by caller", false);
+  if (timeoutSignal.aborted) return new AttemptTimeoutError(timeoutMs);
   if (err instanceof ApiError) return classifyStatus(err.status, err.message);
   const message = err instanceof Error ? err.message : String(err);
   // Network failures and per-attempt timeouts are transient → try the next model.
@@ -189,6 +207,8 @@ async function callGemini<T>(
   target: ModelTarget,
   req: StructuredRequest<T>,
   jsonSchema: Record<string, unknown>,
+  signal: AbortSignal,
+  timeoutMs: number,
 ): Promise<T> {
   const ai = new GoogleGenAI({
     apiKey: target.apiKey,
@@ -210,8 +230,8 @@ async function callGemini<T>(
       responseMimeType: "application/json",
       responseJsonSchema: jsonSchema,
       ...(req.maxOutputTokens ? { maxOutputTokens: req.maxOutputTokens } : {}),
-      httpOptions: { timeout: req.timeoutMs ?? DEFAULT_TIMEOUT_MS },
-      ...(req.signal ? { abortSignal: req.signal } : {}),
+      httpOptions: { timeout: timeoutMs },
+      abortSignal: signal,
     },
   });
 
@@ -222,6 +242,7 @@ async function callOpenRouter<T>(
   target: ModelTarget,
   req: StructuredRequest<T>,
   jsonSchema: Record<string, unknown>,
+  signal: AbortSignal,
 ): Promise<T> {
   const content = req.parts.map((p) =>
     p.type === "text"
@@ -229,13 +250,10 @@ async function callOpenRouter<T>(
       : { type: "image_url", image_url: { url: `data:${p.mimeType};base64,${p.base64}` } },
   );
 
-  const timeout = AbortSignal.timeout(req.timeoutMs ?? DEFAULT_TIMEOUT_MS);
-  const signal = req.signal ? AbortSignal.any([req.signal, timeout]) : timeout;
-
   const res = await fetch(OPENROUTER_URL, {
     method: "POST",
     headers: {
-      Authorization: `Bearer ${target.apiKey}`,
+      Authorization: "Bearer " + target.apiKey,
       "Content-Type": "application/json",
     },
     body: JSON.stringify({
@@ -276,6 +294,42 @@ async function callOpenRouter<T>(
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 /**
+ * Reject as soon as `signal` aborts, even if the underlying SDK ignores it
+ * (e.g. while still reading a response body), so a stalled model can never
+ * hold the request past its per-attempt budget.
+ */
+function raceAbort<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(signal.reason);
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+    work.then(
+      (v) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(v);
+      },
+      (e) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(e);
+      },
+    );
+  });
+}
+
+function describeAttempt(a: AttemptLog): string {
+  return `${a.model} (${a.provider}): ${a.reason ?? "failed"}`;
+}
+
+/** Message that names the real failure of EVERY attempted model. */
+function summarizeFailure(attempts: AttemptLog[], rateLimited: boolean): string {
+  const lead = rateLimited
+    ? "The AI service is rate-limited right now. Please wait a minute and try again."
+    : "AI evaluation failed on every configured model.";
+  const details = attempts.map((a) => describeAttempt({ ...a, reason: a.reason?.slice(0, 160) })).join(" | ");
+  return `${lead} Attempts: ${details}`;
+}
+
+/**
  * Run one structured-output request through the fallback chain.
  * Throws LlmConfigError (no keys) or LlmUnavailableError (all models failed).
  */
@@ -284,22 +338,25 @@ export async function generateStructured<T>(req: StructuredRequest<T>): Promise<
   if (chain.length === 0) throw new LlmConfigError();
 
   const jsonSchema = req.jsonSchema ?? (z.toJSONSchema(req.schema) as Record<string, unknown>);
+  const timeoutMs = req.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const attempts: AttemptLog[] = [];
-  let lastStatus: number | undefined;
 
   for (let i = 0; i < chain.length; i++) {
     const target = chain[i];
     const started = Date.now();
+    // Fresh per-attempt deadline, combined with the caller's signal (if any).
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    const signal = req.signal ? AbortSignal.any([req.signal, timeoutSignal]) : timeoutSignal;
     try {
-      const data =
+      const work =
         target.provider === "gemini"
-          ? await callGemini(target, req, jsonSchema)
-          : await callOpenRouter(target, req, jsonSchema);
+          ? callGemini(target, req, jsonSchema, signal, timeoutMs)
+          : callOpenRouter(target, req, jsonSchema, signal);
+      const data = await raceAbort(work, signal);
       attempts.push({ provider: target.provider, model: target.model, outcome: "success", durationMs: Date.now() - started });
       return { data, provider: target.provider, model: target.model, attempts };
     } catch (err) {
-      const e = classifyUnknown(err, req.signal);
-      lastStatus = e.status ?? lastStatus;
+      const e = classifyUnknown(err, req.signal, timeoutSignal, timeoutMs);
       const isLast = i === chain.length - 1;
       attempts.push({
         provider: target.provider,
@@ -310,18 +367,17 @@ export async function generateStructured<T>(req: StructuredRequest<T>): Promise<
         durationMs: Date.now() - started,
       });
       if (!e.fallbackable || isLast) {
-        throw new LlmUnavailableError(
-          e.status === 429
-            ? "The AI service is rate-limited right now. Please wait a minute and try again."
-            : `AI evaluation failed (${target.model}): ${e.message.slice(0, 200)}`,
-          attempts,
-          lastStatus,
-        );
+        // Report 429 if any model was rate-limited, so a later hop's different
+        // error (e.g. a timeout) does not hide that the quota was the cause.
+        const rateLimited = attempts.some((a) => a.status === 429);
+        const status = rateLimited ? 429 : e.status ?? attempts.findLast((a) => a.status)?.status;
+        throw new LlmUnavailableError(summarizeFailure(attempts, rateLimited), attempts, status);
       }
-      await sleep(Math.min(BACKOFF_BASE_MS * (i + 1), BACKOFF_MAX_MS));
+      // Timeouts already consumed their budget: fail over immediately.
+      if (!(e instanceof AttemptTimeoutError)) await sleep(FAILOVER_BACKOFF_MS);
     }
   }
 
   // Unreachable: the loop either returns or throws.
-  throw new LlmUnavailableError("AI evaluation failed.", attempts, lastStatus);
+  throw new LlmUnavailableError("AI evaluation failed.", attempts);
 }
