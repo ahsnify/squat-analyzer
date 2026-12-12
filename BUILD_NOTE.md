@@ -2,94 +2,154 @@
 
 - **Live Deployment:** https://squat-analyzer.vercel.app/
 - **Repository:** https://github.com/ahsnify/squat-analyzer
-- **Total Time Spent:** ~5 hours (within the 4–6 hour time box)
+- **Actual Time Spent:** ~5.0 hours (target time box: 4–6 hours)
+- **Mocked Components / Manual Steps:** None. The upload -> pose extraction -> bar tracking -> kinematics -> grounded assessment loop runs live on every newly uploaded video.
 
 ---
 
-## 1. Architecture & Key Design Decisions
+## 1. Architecture & Key Engineering Trade-Offs
 
-### Why In-Browser CV + Full Skill Injection (No GPU Backend, No RAG)
+### Client-Side Computer Vision Instead of a Python GPU Backend
 
-- **Zero-GPU client processing:** Running MediaPipe `PoseLandmarker` and the NCC barbell tracker directly in the browser keeps raw user video private on-device, eliminates video upload latency/body-size limits on Vercel Hobby, and scales at `$0` compute cost.
-- **Full structured skill injection over RAG:** The entire 35-page manual distilled cleanly into a 17-rule YAML specification (`skills/squat-standards.yaml`, v1.1.0) small enough to inject in full into `/api/assess`. Full injection prevents RAG retrieval misses, keeps `Ref p.` and `source_section` citations deterministic, and lets anyone edit the skill live in the UI and re-grade cached telemetry immediately.
-- **Capped at 2 API calls per video:** One `/api/bar-anchor` call to seed the NCC tracker, and one batched `/api/assess` call for all reps. Re-evaluating after editing the YAML skill makes only 1 call and skips CV completely.
-- **Deterministic math, qualitative LLM reasoning:** Joint angles, rep boundaries, timing, and tracking coverage are computed deterministically in TypeScript (`src/lib/kinematics.ts`, `src/lib/barTracker.ts`). The LLM grades qualitative standards using keyframes + telemetry and is strictly bounded by schema validation and deterministic guardrails.
+Running MediaPipe `PoseLandmarker` (WebGL/WASM) and the barbell tracker locally in the browser was the highest-leverage scoping decision for a 4–6 hour build:
 
-### Separating Manual Standards from App Guardrails
+- **Bypasses Vercel's 4.5 MB request body ceiling:** A 15-second phone video is 15–40 MB. Keeping video in browser memory (`URL.createObjectURL`) eliminates S3/R2 presigned uploads, Docker containers, FFmpeg transcoding, and GPU cold starts. Serverless API routes receive only `< 1.5 MB` payloads (deterministic JSON telemetry + downscaled 512–640px JPEG keyframes).
+- **Single-pass decoding:** `src/lib/poseExtractor.ts` caches 320px-wide `Uint8Array` grayscale frames in RAM (~22 MB for the 8 s portrait sample; grows linearly with clip length) during the initial 15 fps MediaPipe pass so `src/lib/barTracker.ts` reuses them for Normalized Cross-Correlation (NCC) tracking without decoding the video twice.
+- **Playable overlays without FFmpeg:** Pairing `<video>` with an intrinsic-aspect-ratio-locked `<canvas>` (`requestVideoFrameCallback` with `requestAnimationFrame` fallback) avoids portrait/letterbox coordinate drift, removes server re-encoding latency, and enables instant clickable timestamp seeking, 0.25x/0.5x playback, and frame stepping.
 
-Where the reference manual states a rule qualitatively without a numeric threshold (e.g., bar-path verticality, hip drive, approximate ~45° torso angle), the app explicitly discloses that measurements are context only—avoiding fabricated pass/fail cutoffs. Operational gates (such as `< 75%` bar-tracking coverage) are explicitly labeled as **application tracking-confidence guardrails**, never presented as rules from the manual.
+### Full Structured Skill Injection Over Vector RAG
 
----
+I intentionally skipped Supabase/pgvector or chunked PDF retrieval for the 35-page manual:
 
-## 2. Meaningful AI Mistake Caught & Fixed
+- **Size & recall:** All 17 actionable rules, canonical angle definitions (Ref pp. 9, 11), and cross-cutting caveats distilled into `skills/squat-standards.yaml` (`v1.1.0`) take ~6–7k tokens (~27 KB; <1% of Gemini's context window). Passing the full skill on every call yields 100% rule visibility with zero retrieval misses.
+- **Interrelated rules:** Ref p. 35 explicitly states squat faults are interdependent (e.g., high depth linking to gaze, stance, and knees out) and Ref p. 8 introduces a light-load center-of-mass caveat. Top-k chunking routinely drops cross-referenced caveats.
+- **Instant live mutation:** Reading `skills/squat-standards.yaml` directly from disk (or accepting a browser-edited YAML override string) lets an evaluator change a rule and re-grade in ~2–4 seconds with no re-chunking or re-embedding pipeline. (I would introduce hybrid retrieval only when scaling across dozens of multi-exercise manuals.)
 
-### The Failure (Observed on the Official Common Sample Video)
+### Deterministic Math First, Qualitative LLM Reasoning Second
 
-During verification of the 2-rep common sample squat clip, inspecting the raw telemetry alongside the AI report exposed two simultaneous grounding errors from `gemini-3.5-flash-lite`:
+Joint angles (`hip_angle`, `knee_angle`, `back_angle` per Fig. 2-5), rep boundaries, bottom frames (`t_bottom`), dwell duration, normalized bar drift, and visibility/coverage rates are computed strictly in TypeScript (`src/lib/kinematics.ts` and `src/lib/barTracker.ts`) after median spike rejection and 5-frame smoothing. The LLM receives these verified measurements plus capped keyframes (max 12 frames: start/standing, end, bottom, early ascent) solely to evaluate visual-only cues (e.g., spinal silhouette, head pitch) and synthesize grounded coaching.
 
-1. **Self-contradiction + ignoring the low-confidence coverage rule:** In `Overall summary`, the model wrote that the bar path showed _"mild forward offset... common and acceptable under lighter loads."_ Yet in the `Findings` tab, it graded **both Rep 1 and Rep 2** as **`Doesn't meet standard`**—even though Rep 1's bar tracking coverage was only **74%** (`26%` low-confidence, violating the skill's `> 25%` low-confidence → `cannot_assess` rule).
-2. **Hallucinated `frame_index` values:** Even with verified CV timestamps in the prompt, the model drifted on `frame_index` fields across both reps, triggering 11 post-hoc grounding checks (`CORRECTED: FRAME_INDEX`).
+### Separating Manual Standards from Application Guardrails
 
-### Root Cause
-
-Confidence gating relied too heavily on the LLM respecting the YAML threshold during generation and on post-hoc overrides _after_ the model had already drafted `overall_summary`. That allowed the model to fail a noisy bar trace and produce summary prose that contradicted its own verdicts.
-
-### The Fix
-
-- **Upstream deterministic pre-locking:** Moved `< 75%` coverage gating ahead of the LLM call—dynamically locking any rule whose required signal includes `bar_path_trajectory` (keyed on signal metadata in the YAML rather than hardcoded rule IDs) whenever bar coverage falls below `75%`.
-- **Coherent prompt handoff:** Passed pre-locked `cannot_assess` verdicts into `/api/assess` so `overall_summary` and `What to Do Next` stay strictly consistent with per-rep grades.
-- **Explicit audit trail:** Surfaced all deterministic locks, frame snaps, and model/fallback provenance inside the **Evaluation audit trail** and bottom pipeline footer.
-
-### Verified Outcome
-
-On re-run, low-coverage bar-path reps locked cleanly before LLM generation (`bar_path_vertical_over_midfoot#2: locked cannot_assess - bar tracking coverage 71% < 75% app guardrail`), `AI verdicts overridden` and `Frames snapped` dropped to `0`, and `Overall summary`, `What to Do Next`, and per-rep cards aligned cleanly.
+To avoid inventing thresholds and presenting them as document rules, `skills/squat-standards.yaml` tags each criterion as `quantitative_binary` (depth relative to top of patella; rack safety direction), `approximate_quantitative` (`~45°` back angle, `~1 step` walkout), or `qualitative` (bar path verticality, hip drive, turnaround rebound, flat feet). For qualitative standards, normalized metrics (e.g., shoe-lengths) are shown as descriptive context with an explicit disclosure that the manual defines no numeric cutoff. Tracking gates (`visibility < 0.60`, `NCC < 0.65`, `< 75%` bar-tracking coverage) are explicitly labeled in the UI as **application tracking-confidence limits**, not manual requirements.
 
 ---
 
-## 3. Verification Evidence Across 3 Distinct Recordings
+## 2. Documented Assumptions
 
-### Test 1: Official Common Sample Squat Video (Standard Side-View)
-
-- **Input:** Official sample video from the assignment brief (`810×1440`, `7.9 s`, `119 frames` at `15 fps`, 2 reps).
-- **Result:** Cleanly detected 2 reps, rendered live skeleton, depth line, vertical midfoot reference line, solid-vs-dashed bar path, and Rep/Phase HUD. Graded all 17 rules per rep/set (26 total grounded items) with clickable frame jumps and verified `Ref p.` + `source_section` citations. Correctly locked the 5 frontal-plane/non-visual rules and missing unrack/re-rack safety to `Cannot Assess`. Re-verified after the final kinematics guardrail update with zero regressions.
-
-### Test 2: Non-Side-Angle Squat Video (Difficult Recording)
-
-- **Input:** Alternate squat recording filmed off-axis (not a pure side profile).
-- **Result:** Completed analysis cleanly without crashing, detected squat repetitions, and generated grounded assessment output while preserving browser-only processing.
-
-### Test 3: Push-Up Video (Unsuitable / Non-Squat Recording — Caught & Fixed an Edge Case)
-
-- **Input:** `vidssave.com Push up variations.mp4` (`720×1280`, `7.9 s`, `119 frames` at `15 fps`) — side-view horizontal push-ups with lower legs cropped out of frame.
-- **Initial Failure Caught:** Because the initial rep detector tracked vertical hip displacement alone, it miscounted 2 push-ups as 2 squat reps, spent both API calls, and—although the LLM rightly identified _"a floor exercise rather than a low-bar back squat"_ and locked 16/26 findings to `Cannot Assess`—still awarded **6 `Meets standard` badges** and displayed squat coaching cues in `What to Do Next`.
-- **Fix (`src/lib/kinematics.ts`):** Added conservative deterministic gates before `/api/bar-anchor` or `/api/assess`:
-  1. **Upright torso check:** Rejects horizontal floor exercises where 90th-percentile torso angle never reaches upright (`< 45°`).
-  2. **Lower-body visibility check:** Rejects clips where near-side knee visibility is `< 0.60` in `> 85%` of frames AND feet are invisible in `> 85%` of frames (while still allowing upright squats with cropped feet if knees are visible).
-  3. **Hip-flexion check:** Candidate reps must start upright and close the hip angle (`< 150°`) when hip/knee landmarks are visible.
-- **Verified Post-Fix Result:** Re-running the exact same push-up clip stopped cleanly at **Detecting reps & kinematics** with quantified user feedback (_"Your legs and knees are out of frame, so we can't verify any squat repetitions. Your knees were hard to see in 98% of the video and your feet in 100%."_) and skipped both `/api/bar-anchor` and `/api/assess` (`0` API calls spent).
+| Area                          | Assumption & Rationale                                                                                                                                                                                                                                                                        |
+| :---------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Anatomical proxy on depth** | MediaPipe estimates skeletal hip/knee joint centers rather than the shorts-crease apex (Point B) and top of patella (Point A, Ref p. 2) (~1–2 cm offset). Borderline reps within `±0.05` normalized femur lengths trigger visual bottom-frame inspection and explicit uncertainty disclosure. |
+| **Unknown barbell load**      | Video does not reveal load-to-bodyweight ratio. Mild forward bar offsets surface the Ref pp. 7–8 light-load COM caveat rather than hard-failing automatically.                                                                                                                                |
+| **Low-bar default scope**     | The manual defines "the squat" as the low-bar back squat (Ref pp. 2, 13). Front squats and high-bar ("Olympic") squats are flagged as style mismatches per Ref pp. 12–15 rather than silently re-graded under different rules.                                                                |
+| **Camera & subject scope**    | MVP targets one primary lifter filmed by a stationary perpendicular camera, auto-selecting near-side limbs via nose/ear orientation (`left` vs. `right`).                                                                                                                                     |
+| **Input constraints**         | `.mp4`, `.webm`, `.mov`, `<= 60s`, `<= 50 MB`, sampled at 15 fps—covering a full multi-rep working set while staying responsive in browser RAM.                                                                                                                                               |
+| **Common sample video**       | Accessed directly via the clickable "View squat video on YouTube" link on assignment brief p. 1 (`810×1440`, `7.9s`, `119` frames at 15 fps, 2 reps).                                                                                                                                         |
 
 ---
 
-## 4. Production Reliability & UX Fixes
+## 3. Time Log & Cost Breakdown
 
-- **Vercel `HTTP 504` timeouts & OpenRouter `HTTP 401` masking:** During live production testing under Gemini free-tier throttling, sequential model retries exceeded the 60s route cap (returning HTML `504`s), and an unauthenticated fallback key masked the real upstream Gemini error with OpenRouter `HTTP 401`. Fixed by raising `export const maxDuration = 180` on `/api/assess` and `/api/bar-anchor`, enforcing strict per-attempt timeouts (25s / 35s) with `<= 1s` failover delay in `src/lib/llm.ts`, gating OpenRouter on non-empty `sk-or-` keys, and reporting per-model failure reasons cleanly.
-- **Upload progress visibility:** Added smooth auto-scrolling to the processing card on upload (and back to top when results mount) so users immediately see progress below the recording checklist.
+### Actual Time Spent (~5.0 Hours)
+
+| Block                               | Hours  | Work Completed                                                                                                                                                                                      |
+| :---------------------------------- | :----: | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Spec & Skill Extraction             | ~1.0 h | Audited Ref pp. 1–35, authored `CLAUDE.md` and `skills/squat-standards.yaml` (`v1.1.0`, 17 rules with `source_section`, `ref_pages`, and side-view flags).                                          |
+| Core Implementation                 | ~2.0 h | Built across 4 isolated Claude Code sessions: schemas/loader/LLM failover, MediaPipe + kinematics, VLM-seeded NCC bar tracker + canvas player, `/api/assess` + consumer report + live Skill Editor. |
+| Verification & Grounding Fixes      | ~1.5 h | Caught and fixed the LLM summary-vs-verdict contradiction, `< 75%` bar-coverage bypass, frame-index drift, progressive disclosure UX, and Vercel 504 / OpenRouter 401 failover bugs.                |
+| Multi-Video Testing & Edge-Case Fix | ~0.5 h | Tested common sample squat video and non-squat push-up clip; added deterministic non-squat gates in `src/lib/kinematics.ts` and re-verified both videos on production.                              |
+
+### Approximate Build & Per-Video Costs
+
+| Cost Category                        | Actual Spend                                                                  | Paid Equivalent / Notes                                                                                                                                                                                                           |
+| :----------------------------------- | :---------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Build (Coding & Infra)**           | **$0 incremental API/hosting** (covered by existing Claude Code subscription) | Vercel (free tier, $0), Google AI Studio free tier ($0), OpenRouter free tier ($0).                                                                                                                                               |
+| **Per-Video Runtime (2 API calls)**  | **$0.00 / video** on free tier                                                | ~**$0.004–$0.016 / video** at paid Gemini Flash token rates (1× `/api/bar-anchor` with 3–5 640px frames + 1× `/api/assess` with ~6–7k-token YAML, JSON telemetry, and <= 12 512px frames). Pose + NCC tracking run locally at $0. |
+| **Unsuitable / Non-Squat Rejection** | **$0.00 / video**                                                             | Rejected deterministically in browser kinematics before any LLM API call fires.                                                                                                                                                   |
 
 ---
 
-## 5. Known Limitations & Honest Trade-Offs
+## 4. How AI Was Used: Delegation, Inspection & Meaningful Failures Fixed
 
-1. **VLM bar-anchor variance near the 75% tracking gate:** Gemini 3.x models do not support `temperature: 0`, so `/api/bar-anchor` collar coordinates can vary by a few pixels across runs. On borderline clips where NCC coverage sits near `75%`, one run can land at `74%` (deterministically locked to `Cannot Assess`) while another lands above `75%` and gets graded.
-2. **Single-camera 2D side-view limits:** Frontal-plane mechanics (stance width, toe-out angle, knee valgus, grip symmetry) and non-visual cues (breathing/bracing, chalk) are fundamentally unobservable from a side view and remain locked to `Cannot Assess`.
-3. **Subtle qualitative phrasing drift:** On qualitative criteria without numeric cutoffs (e.g., `Hip Drive`), the VLM can occasionally over-index on visual bar drift rather than a small numeric angle delta (for example, noting forward torso tip when deterministic `Back Δ` measured `+1.7°`). Raw measured telemetry is always shown directly on each card so users and coaches can verify the exact numbers.
-4. **High-bar vs. low-bar scope:** The reference manual specifies low-bar back squat mechanics; high-bar squats are surfaced with an explicit caveat rather than forcing low-bar torso-angle standards silently.
-5. **Free-tier API quotas:** Running on Google AI Studio free tier (~5 RPM on `gemini-3.8-flash`) can trigger rate limits under rapid back-to-back testing; automatic failover to `gemini-3.5-flash-lite` and OpenRouter mitigates this in production.
+### What I Delegated vs. What I Manually Inspected
+
+- **Delegated to Claude Code (VS Code, Opus 5.5, 4 scoped sessions separated by `/clear`):** Next.js scaffolding, Zod schemas (`src/lib/schema.ts`), MediaPipe WASM/WebGL integration (`poseExtractor.ts`), NCC patch tracking (`barTracker.ts`), canvas overlay math (`AnnotatedPlayer.tsx`), API route wiring, and responsive Dark Studio UI components—strictly constrained by `CLAUDE.md`.
+- **Owned & Manually Inspected:**
+  - Audited all 35 reference pages line-by-line to verify exact section titles, Fig. 2-10 depth taxonomy, and contrarian low-bar cues (preventing generic LLM advice from leaking into the skill).
+  - Enforced Gemini 3.x API constraints (`gemini-3.8-flash` / `gemini-3.5-flash-lite`, explicitly forbidding deprecated `temperature`/`top_p`/`top_k` params that trigger HTTP 400).
+  - Caught 6 pre-flight architectural issues before running Sessions 2–4 (single-pass 320px grayscale caching, portrait aspect-ratio canvas locking, Vercel `outputFileTracingIncludes` to avoid `ENOENT` on `skills/`, and 12-keyframe payload capping).
+  - Inspected raw per-rep telemetry against rendered UI cards, timestamps, and visual overlays across both test videos.
+
+### Meaningful AI Mistake Caught & Corrected (Headline Case)
+
+- **What failed (Before):** On the 2-rep official common sample video, inspecting raw telemetry beside the `gemini-3.5-flash-lite` report exposed two simultaneous grounding failures:
+  1. **Self-contradiction + bypassed low-confidence rule:** The **Overall Summary** called the bar path _"mild forward offset relative to the midfoot, which is common and acceptable under lighter loads,"_ while the model simultaneously graded both Rep 1 and Rep 2 as **`does_not_meet_standard`**—even though Rep 1 had only **74% bar-tracking coverage** (violating the skill's explicit `> 25%` low-confidence -> `cannot_assess` rule) and the manual specifies no numeric drift cutoff.
+  2. **Drifted frame indices:** Even when handed verified CV timestamps in the prompt, the model hallucinated `frame_index` values that had to be snapped back in post-processing (`CORRECTED: FRAME_INDEX`, 11 deterministic checks applied).
+
+  ![Before fix: summary vs verdict contradiction](./docs/evidence/common-sample-before-fix.png)
+
+- **Root cause:** Confidence gating was left partly to LLM prompt adherence and post-hoc overrides _after_ generation, allowing the model to fail a noisy trace and write a summary that contradicted post-processed verdicts.
+- **Architectural fix (`src/app/api/assess/route.ts`):**
+  - Moved deterministic `cannot_assess` locks **upstream** (before calling the LLM) and keyed the `< 75%` coverage lock dynamically on the `bar_path_trajectory` signal in `required_signals`—zero hardcoded rule IDs in API routes, preserving live YAML mutability.
+  - Passed pre-locked verdicts directly into the prompt so `overall_summary` and **What to Do Next** stay consistent with final per-rep cards, while retaining post-processing as a hard safety net.
+  - Applied progressive disclosure in `AssessmentReport.tsx` and `page.tsx`: consumer coaching (`Why`, `What to do`, compact `Observed:` + `Note / Uncertainty:`, and `Manual: <source_section> · Ref p. ...`) stays visible up front while raw telemetry and guardrail traces sit inside a 1-click expandable drawer.
+- **Verified result (After):** On re-run, low-coverage bar-path reps locked cleanly upstream (`bar_path_vertical_over_midfoot#2: locked cannot_assess · bar tracking coverage 71% < 75% app guardrail`), `AI verdicts overridden`, `Citations corrected`, and `Frames snapped` all dropped to `0`, and Summary counts (`3 fails, 15 meets, 8 cannot assess = 26 findings`) aligned exactly with per-rep cards.
+
+### Curated Design Decision Trace
+
+> **Signal-keyed guardrail decision:** When hardening the `< 75%` bar-tracking rule, I initially specified applying it to `bar_path_vertical_over_midfoot`. Because `CLAUDE.md` forbids hardcoding rule IDs inside API routes, the implementation keyed the lock on any rule declaring `bar_path_trajectory` in `required_signals`—so renaming or adding a bar-path rule in the YAML during a live review automatically inherits the coverage guardrail with zero code changes.
 
 ---
 
-## 6. Time Log (~5 Hours Total)
+## 5. Verification Evidence Across 2 Recordings
 
-- **~1.0 hr:** Manual decomposition into `skills/squat-standards.yaml` (v1.1.0, 17 rules with `source_section` and `ref_pages`), architecture planning, and `CLAUDE.md` constraints.
-- **~2.0 hrs:** Core implementation across 4 scoped sessions (MediaPipe pose extraction, NCC bar tracker + `/api/bar-anchor`, deterministic kinematics, `/api/assess` + guardrails, interactive `AnnotatedPlayer`, `AssessmentReport`, and live `SkillEditorDrawer`).
-- **~1.5 hrs:** End-to-end verification, catching and fixing the LLM grounding/coverage-gate contradiction, Vercel deployment, fixing `504`/`401` failover handling, and upload auto-scroll polish.
-- **~0.5 hr:** Multi-video testing (common sample, oblique squat, push-up clip), fixing the deterministic non-squat rejection in `kinematics.ts`, regression testing, and finalizing documentation.
+### Test 1 — Official Common Sample Video (Side-View Barbell Squat)
+
+- **Input:** Common sample from assignment brief p. 1 (`810×1440`, `7.9s`, `119` frames at 15 fps, 2 reps).
+- **Landmark placement:** Near-side hip, knee, ankle, heel, toe, and shoulder markers tracked the lifter cleanly without aspect-ratio drift on the portrait frame; observed points rendered solid emerald while occluded/low-confidence segments switched to hollow dashed amber.
+- **Bar path:** VLM anchors seeded the NCC tracker across both reps; vertical midfoot plumb line aligned with the arch midpoint (`midpoint(heel, toe)`). Rep 2 dropped to 71% NCC coverage and deterministically triggered the `< 75%` `cannot_assess` guardrail instead of guessing.
+- **Source grounding:** Every finding cited valid `source_section` headings and `Ref pp. 1–35` pages matching `skills/squat-standards.yaml` (`0` citation corrections needed). Contrarian manual cues appeared accurately (rejecting undersurface-of-thigh parallel per Fig. 2-10; cueing thumbs on top with elevated elbows; locking all 5 frontal/non-visual rules to `cannot_assess`).
+- **Final feedback:** Summary, prioritized **What to Do Next** checklist, and per-rep cards aligned without contradiction; clicking any timestamp pill sought and paused `<video>` on the exact proof frame.
+- **Live skill mutation check:** Editing a rule in the Skill Editor drawer confirmed Zod validation rejects malformed overrides (e.g., setting `cannot_assess` without a `cannot_assess_reason`) before hitting `/api/assess`, and valid edits re-evaluate in ~2–4 seconds without re-running browser CV.
+
+The screenshots below are from a later run of the same clip. In that run both reps cleared the 75% gate (Rep 1 at 79% coverage, 78% overall with 4 anchors), so bar path was graded on both reps instead of locked. That gave 2 fails, 17 meets, and 7 cannot assess (26 findings), compared with the 71% lock described above. This is the run-to-run anchor variance described in Limitation 1.
+
+**Summary tab:** annotated player (Rep/Phase HUD, joint angles, midfoot line, bar path, observed vs. estimated legend), overall summary, and the What to Do Next checklist with a jump-to-frame pill.
+
+![Common sample: annotated player and overall summary](./docs/evidence/common-sample-squat-1.png)
+
+**Findings tab:** per-rep card with `Why` / `What to do`, the `Observed:` metrics tagged `(estimated)` where low-confidence, `Note / Uncertainty:` stating that the manual gives no numeric tolerance, and the `Manual: <source_section> · Ref p. ...` citation.
+
+![Common sample: per-rep findings with citation](./docs/evidence/common-sample-squat-2.png)
+
+**Measurements tab:** capture check (2 reps, left-facing, side-on ratio 0.19, feet 100% visible, bar tracked 78%) and Rep 1 bottom-frame telemetry (hip −0.15 FL below knee, back angle 58.1°, Back Δ early ascent 1.7°, bottom dwell 0.33 s).
+
+![Common sample: capture check and per-rep telemetry](./docs/evidence/common-sample-squat-3.png)
+
+### Test 2 — Non-Squat Push-Up Video (Unsuitable Recording — Edge Case Caught & Fixed)
+
+- **Input:** `vidssave.com_Push_up_variations.mp4` (`720×1280`, `7.9s`, `119` frames at 15 fps) — horizontal floor exercise with legs partially cropped.
+- **Initial failure caught:** Although the app did not crash, found no barbell, and locked 16/26 findings to `cannot_assess`, the initial rep detector tracked vertical hip drop alone (`hip_y`). As a result, it miscounted 2 push-ups as 2 squat reps, spent both API calls, and awarded **6 green `meets_standard` badges** alongside barbell squat cues.
+- **Fix (`src/lib/kinematics.ts`):** Added three conservative physics gates _before_ `/api/bar-anchor` or `/api/assess`:
+  1. **Upright standing check:** Rejects horizontal floor exercises if 90th-percentile torso angle never reaches upright (`< 45°`).
+  2. **Lower-body visibility check:** Rejects clips where near-side knee visibility `< 0.60` in `> 85%` of frames and feet are absent (while still allowing real standing squats with cropped feet if knees are visible).
+  3. **Hip-flexion check:** Candidate reps must start upright and close the hip angle (`< 150°`).
+- **Verified post-fix result:** Re-running the exact same push-up clip stopped cleanly at **Detecting reps & kinematics** with measured proof (_"knees were hard to see in 98% of the video and your feet in 100%"_), clear re-filming guidance, and **0 API calls spent**. Re-running the official common sample confirmed zero regression on valid squats.
+
+![Push-up clip deterministic rejection](./docs/evidence/non-squat-pushup-rejected.png)
+
+---
+
+## 6. Production Reliability Fixes & Known Limitations
+
+### Production Reliability Hardening
+
+- **Vercel `HTTP 504` timeouts & OpenRouter `HTTP 401` masking:** Under Gemini free-tier latency/429s, sequential retries initially exceeded Vercel's 60s cap (returning HTML 504) and fell through to an unconfigured OpenRouter placeholder (returning 401 and masking the real Gemini error). Fixed by raising `export const maxDuration = 180` on both API routes, enforcing strict per-attempt `AbortSignal.timeout` limits (`25s` bar-anchor, `35s` assess) with `<= 1s` failover delay, gating OpenRouter strictly on trimmed keys starting with `sk-or-`, and surfacing per-model failure reasons when all providers fail.
+- **Upload UX polish:** Added smooth auto-scrolling to the processing progress card on file selection (and back to top when results render) so progress is immediately visible below the recording checklist.
+
+### Known Limitations & Honest Trade-Offs
+
+1. **VLM bar-anchor variance near the 75% tracking gate:** Gemini 3.x models reject `temperature: 0`. Small run-to-run pixel shifts in `/api/bar-anchor` can move a borderline rep from ~76% (graded) to ~71% (locked `cannot_assess`). Replacing VLM anchor seeding with a lightweight client-side ONNX/YOLO plate detector would make bar tracking fully deterministic.
+2. **Subtle qualitative phrasing drift:** On Rep 1 `Hip Drive`, deterministic telemetry recorded `Back Δ +1.7°` (torso held steady / slightly more upright during early ascent), yet the LLM still wrote _"as the torso tips forward"_ due to `-0.40 SL` horizontal bar drift. Surfacing the exact deterministic telemetry alongside the prose makes this inspectable, and tighter metric-to-cue constraints would eliminate it.
+3. **2D monocular side-view geometry limits:** Frontal-plane mechanics (stance width, 30° toe-out, knees out, grip symmetry) and non-visual cues (Valsalva bracing, chalk) cannot be assessed from a single side view; full assessment would require a front-3/4 camera angle.
+4. **Free-tier API quotas:** Google AI Studio free tier (`~5 RPM` on `gemini-3.8-flash`) can throttle back-to-back uploads during heavy testing; automatic failover to `gemini-3.5-flash-lite` (`~15 RPM`) and optional OpenRouter Gemma 4 mitigates this for live demos.
