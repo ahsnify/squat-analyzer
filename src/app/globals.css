@@ -1,26 +1,68 @@
 @import "tailwindcss";
 
-:root {
-  --background: #ffffff;
-  --foreground: #171717;
-}
-
+/*
+ * Dark Studio theme tokens (CLAUDE.md "Visual Design & Responsive UI System").
+ * Dark surfaces keep video playback and pose / bar-path overlays legible.
+ */
 @theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
+  /* Typography: Bricolage Grotesque headings, Inter copy, JetBrains Mono readouts */
+  --font-display: var(--font-bricolage), ui-sans-serif, system-ui, sans-serif;
+  --font-sans: var(--font-inter), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: var(--font-jetbrains), ui-monospace, SFMono-Regular, monospace;
+
+  /* Brand accent: Emerald -> Sky */
+  --color-brand-from: #6ee7b7;
+  --color-brand-to: #38bdf8;
+
+  /* Semantic accents */
+  --color-observed: var(--color-emerald-400);
+  --color-estimated: var(--color-amber-400);
+  --color-verdict-pass: var(--color-emerald-400);
+  --color-verdict-fail: var(--color-rose-400);
+  --color-verdict-na: var(--color-zinc-400);
+
+  /* Surfaces */
+  --color-studio: var(--color-zinc-950);
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
-  }
+:root {
+  color-scheme: dark;
+  --background: #09090b;
+  --foreground: #f4f4f5;
 }
 
+html,
 body {
   background: var(--background);
   color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+}
+
+body {
+  /* Subtle studio glow behind content; static, no animation cost. */
+  background-image:
+    radial-gradient(60rem 30rem at 15% -10%, rgb(110 231 183 / 0.07), transparent 60%),
+    radial-gradient(50rem 28rem at 95% 0%, rgb(56 189 248 / 0.06), transparent 60%);
+  background-attachment: fixed;
+}
+
+@layer components {
+  /* Elevated glass card */
+  .studio-card {
+    @apply rounded-2xl border border-white/10 bg-zinc-900/70 backdrop-blur-md;
+  }
+
+  /* Emerald -> Sky gradient text */
+  .text-brand-gradient {
+    @apply bg-gradient-to-r from-brand-from to-brand-to bg-clip-text text-transparent;
+  }
+}
+
+@layer utilities {
+  .tabular {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+::selection {
+  background: rgb(110 231 183 / 0.3);
 }
