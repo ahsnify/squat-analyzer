@@ -66,6 +66,21 @@ export const KINEMATICS_PARAMS = {
   walkoutTravel: 0.25,
   /** Rep-frame coverage needed to call a foot-lift / bar trace "observed" rather than "estimated". */
   observedCoverage: 0.8,
+  /**
+   * Activity-recognition gates (is this a standing squat at all?) — NOT technique standards.
+   * They only reject movements that are physically not a squat (horizontal floor exercises,
+   * straight-body bobbing); they never grade a real squat.
+   */
+  /** 90th-percentile torso inclination (deg above horizontal) below which the person never stands upright. */
+  uprightBackAngleMin: 45,
+  /** Percentile of the observed back-angle trace used for the upright check. */
+  uprightPercentile: 0.9,
+  /** A candidate rep must start/end with the torso at least this inclined (deg) to count as standing. */
+  repStandingBackAngleMin: 45,
+  /** Minimum observed hip angle (deg) over a candidate rep must drop below this — otherwise no hip flexion occurred. */
+  repMaxMinHipAngle: 150,
+  /** Fraction of pose frames with the near knee below visibility threshold that, combined with cropped feet, means legs are out of frame. */
+  legsOutOfFrameFraction: 0.85,
 } as const;
 
 const P = KINEMATICS_PARAMS;
@@ -549,6 +564,29 @@ export function analyzeKinematics(
       )}% of the video. Foot contact, knee-over-toe and mid-foot balance checks may not be possible.`,
     });
   }
+  // --- Activity gate: legs out of frame ---------------------------------------
+  // Only when BOTH the near knee is mostly invisible AND the feet are mostly cropped.
+  // Cropped feet alone (knees visible) must still proceed — those criteria become cannot_assess.
+  {
+    let kneeHidden = 0;
+    for (let i = 0; i < n; i++) {
+      const lm = frames[i].pose?.landmarks;
+      if (!lm) continue;
+      if (lm[sideName(side, "knee")].visibility < LANDMARK_VISIBILITY_THRESHOLD) kneeHidden++;
+    }
+    const kneeHiddenFraction = kneeHidden / poseFrames;
+    const feetHiddenFraction = 1 - feetVisibleFraction;
+    if (kneeHiddenFraction > P.legsOutOfFrameFraction && feetHiddenFraction > P.legsOutOfFrameFraction) {
+      throw new PipelineError(
+        "no_reps_detected",
+        "Your legs and knees are out of frame, so we can't verify any squat repetitions.",
+        `Your knees were hard to see in ${Math.round(kneeHiddenFraction * 100)}% of the video and your feet in ${Math.round(
+          feetHiddenFraction * 100,
+        )}%. Film from the side with your full body (head to feet) in frame for the entire set.`,
+      );
+    }
+  }
+
   if (poseCoverage < 0.9) {
     issues.push({
       code: "low_pose_coverage",
@@ -572,6 +610,24 @@ export function analyzeKinematics(
     kneeAngle[i] = angleAtDeg(hp.x[i], hp.y[i], kn.x[i], kn.y[i], an.x[i], an.y[i]);
     // back_angle: torso line vs horizontal floor
     backAngle[i] = inclinationDeg(sh.x[i], sh.y[i], hp.x[i], hp.y[i]);
+  }
+
+  // Frames where the torso line rests on observed (not estimated/occluded) shoulder and hip points.
+  const torsoObserved = (i: number) => sh.prov[i] === "observed" && hp.prov[i] === "observed";
+
+  // --- Activity gate: never stands upright (horizontal floor exercise) -------
+  {
+    const observedBack: number[] = [];
+    for (let i = 0; i < n; i++) if (torsoObserved(i) && isNum(backAngle[i])) observedBack.push(backAngle[i]);
+    const p90Back = percentile(observedBack, P.uprightPercentile);
+    // With no observed torso frames we can't tell; later gates (rep detection) still apply.
+    if (isNum(p90Back) && p90Back < P.uprightBackAngleMin) {
+      throw new PipelineError(
+        "no_reps_detected",
+        "This video does not appear to show a standing squat.",
+        "The person stays nearly horizontal (for example, a floor exercise like push-ups). Upload a side-view video of a standing barbell squat with your full body in frame.",
+      );
+    }
   }
 
   const standingHipY = percentile(Array.from(hp.y), P.standingPercentile);
@@ -664,12 +720,43 @@ export function analyzeKinematics(
     }
   }
 
-  // Reject steps / walkout dips and implausibly fast "reps".
+  // Squat-mechanics checks on a candidate window. Each returns NaN when unmeasurable, in which
+  // case the check is skipped (conservative: missing data never rejects a rep by itself).
+  const standingBackAngle = (w: RepWindow): number => {
+    const top = [w.start, w.start + 1, w.start + 2, w.end - 2, w.end - 1, w.end].filter(
+      (i, k, arr) => i >= w.start && i <= w.end && arr.indexOf(i) === k && torsoObserved(i) && isNum(backAngle[i]),
+    );
+    return median(top.map((i) => backAngle[i]));
+  };
+  const minObservedHipAngle = (w: RepWindow): number => {
+    let min = Infinity;
+    for (let i = w.start; i <= w.end; i++) {
+      if (!torsoObserved(i) || kn.prov[i] !== "observed" || !isNum(hipAngle[i])) continue;
+      min = Math.min(min, hipAngle[i]);
+    }
+    return isFinite(min) ? min : NaN;
+  };
+
+  // Reject steps / walkout dips, implausibly fast "reps", and non-squat motion.
   const accepted: RepWindow[] = [];
   for (const w of windows) {
     const travel = footTravel(w.start, w.end);
     const durationSec = (w.end - w.start) / fps;
-    if (isNum(travel) && travel > P.maxFootTravelInRep) {
+    const standBack = standingBackAngle(w);
+    const minHip = minObservedHipAngle(w);
+    if (isNum(standBack) && standBack < P.repStandingBackAngleMin) {
+      rejected.push({
+        start_frame: w.start,
+        end_frame: w.end,
+        reason: `torso was not upright at the start/end (${round(standBack, 1)}° from horizontal) — not a standing squat`,
+      });
+    } else if (isNum(minHip) && minHip >= P.repMaxMinHipAngle) {
+      rejected.push({
+        start_frame: w.start,
+        end_frame: w.end,
+        reason: `the hips never bent (smallest hip angle ${round(minHip, 1)}°) — straight-body up-and-down motion, not a squat`,
+      });
+    } else if (isNum(travel) && travel > P.maxFootTravelInRep) {
       rejected.push({
         start_frame: w.start,
         end_frame: w.end,
@@ -955,7 +1042,7 @@ export function analyzeKinematics(
     const hints: string[] = [];
     if (isOblique) hints.push("the camera appears angled rather than side-on");
     if (!feetVisible) hints.push("your feet are cropped or hard to see");
-    if (rejected.length) hints.push(`${rejected.length} movement${rejected.length > 1 ? "s were" : " was"} too shallow or involved stepping`);
+    if (rejected.length) hints.push(`${rejected.length} movement${rejected.length > 1 ? "s were" : " was"} too shallow, involved stepping, or didn't look like a squat`);
     throw new PipelineError(
       "no_reps_detected",
       "We didn't find any complete squat reps in this video.",
