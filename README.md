@@ -1,6 +1,10 @@
 # Squat Analyzer — Side-View Barbell Squat Coaching App
 
+<<<<<<< HEAD
 A browser-first, evidence-grounded barbell squat analyzer built against a structured 35-page _Starting Strength_–based reference manual (`skills/squat-standards.yaml`, v1.1.0, 17 rules).
+=======
+A browser-first, evidence-grounded barbell squat analyzer built against a structured 35-page *Starting Strength*–based reference manual (`skills/squat-standards.yaml`, v1.1.0, 17 rules).
+>>>>>>> da58ee96034e2fb6d4b211c7c761354e319176f8
 
 - **Live App:** https://squat-analyzer.vercel.app/
 - **Repository:** https://github.com/ahsnify/squat-analyzer
