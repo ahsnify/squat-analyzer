@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type Ref } from "react";
 import {
   AlertTriangle,
   Camera,
@@ -60,10 +60,32 @@ const CHECKLIST = [
 
 const ACCEPT_ATTR = [...ACCEPTED_EXTENSIONS, ...ACCEPTED_MIME_TYPES].join(",");
 
+function scrollIntoViewSoon(el: HTMLElement | null) {
+  if (!el) return;
+  const reduce = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
+  const raf = requestAnimationFrame(() => {
+    el.scrollIntoView({ behavior: reduce ? "auto" : "smooth", block: "center" });
+  });
+  return () => cancelAnimationFrame(raf);
+}
+
 export default function VideoUploader({ busy, stages, error, fileName, onFile, onCancel }: VideoUploaderProps) {
   const inputId = useId();
   const inputRef = useRef<HTMLInputElement>(null);
   const [dragging, setDragging] = useState(false);
+  const progressRef = useRef<HTMLElement>(null);
+  const errorRef = useRef<HTMLDivElement>(null);
+
+  // Bring the progress card into view when processing starts.
+  const tracking = busy && stages !== null;
+  useEffect(() => {
+    if (tracking) return scrollIntoViewSoon(progressRef.current);
+  }, [tracking]);
+
+  // Bring a newly surfaced error into view.
+  useEffect(() => {
+    if (error) return scrollIntoViewSoon(errorRef.current);
+  }, [error]);
 
   const handleFiles = useCallback(
     (files: FileList | null) => {
@@ -151,7 +173,7 @@ export default function VideoUploader({ busy, stages, error, fileName, onFile, o
       </div>
 
       {error && (
-        <div role="alert" className="flex gap-3 rounded-2xl border border-rose-400/30 bg-rose-400/10 p-4">
+        <div ref={errorRef} role="alert" className="flex gap-3 rounded-2xl border border-rose-400/30 bg-rose-400/10 p-4">
           <AlertTriangle className="mt-0.5 size-5 shrink-0 text-rose-300" aria-hidden />
           <div className="flex flex-col gap-1">
             <p className="font-medium text-rose-100">{error.message}</p>
@@ -160,24 +182,26 @@ export default function VideoUploader({ busy, stages, error, fileName, onFile, o
         </div>
       )}
 
-      {stages && <ProgressTracker stages={stages} fileName={fileName} busy={busy} onCancel={onCancel} />}
+      {stages && <ProgressTracker ref={progressRef} stages={stages} fileName={fileName} busy={busy} onCancel={onCancel} />}
     </div>
   );
 }
 
 function ProgressTracker({
+  ref,
   stages,
   fileName,
   busy,
   onCancel,
 }: {
+  ref?: Ref<HTMLElement>;
   stages: StageState[];
   fileName?: string | null;
   busy: boolean;
   onCancel?: () => void;
 }) {
   return (
-    <section className="studio-card p-5" aria-live="polite">
+    <section ref={ref} className="studio-card p-5" aria-live="polite">
       <div className="mb-4 flex items-center justify-between gap-3">
         <p className="truncate text-sm text-zinc-400">
           {busy ? "Analyzing" : "Analysis"} <span className="font-mono text-zinc-200">{fileName}</span>

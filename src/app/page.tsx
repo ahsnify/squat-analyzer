@@ -72,6 +72,14 @@ export default function Home() {
   }, [videoUrl]);
   useEffect(() => () => result?.extraction.dispose(), [result]);
 
+  // When analysis finishes and the player + report mount, return to the top.
+  const hasResult = result !== null;
+  useEffect(() => {
+    if (!hasResult) return;
+    const reduce = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
+    window.scrollTo({ top: 0, behavior: reduce ? "auto" : "smooth" });
+  }, [hasResult]);
+
   const patchStage = useCallback((id: StageId, patch: Partial<StageState>) => {
     setStages((prev) => prev?.map((s) => (s.id === id ? { ...s, ...patch } : s)) ?? prev);
   }, []);
